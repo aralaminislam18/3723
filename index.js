@@ -53,41 +53,47 @@ const TTL_DEFAULT = 3 * 24 * 60 * 60; // ৩ দিন
 const TTL_CALL = 45;
 const TTL_CALL_ENDED = 120;
 
-// ---- কার্সর (শেষ কোন সময় পর্যন্ত পুশ গেছে) --------------------------------
-const cursorRef = db.ref("/_pushServerState/lastProcessedAt");
-let lastProcessedAt = 0;
-let resumeFrom = 0; // চালুর সময়ের কার্সর; চলার মধ্যে বদলায় না
-let saveTimer = null;
+// ---- বাদ পড়া পুশ: কোনটা পাঠানো হয়েছে তার হিসাব -----------------------------
+const stateRef = db.ref("/_pushServerState");
+const sentRef = stateRef.child("sent"); // sent/{key} = মেসেজের সময়
+const KEEP_MS = 3 * 24 * 60 * 60 * 1000; // ৩ দিনের মধ্যে বাদ পড়াগুলো আবার যাবে
+const sent = new Set();
+const busy = new Set();
+let replayFrom = 0;
 
-async function loadCursor() {
-  try {
-    const saved = (await cursorRef.get()).val();
-    lastProcessedAt = typeof saved === "number" ? saved : Date.now();
-  } catch (err) {
-    console.error("Failed to load cursor, defaulting to now:", err);
-    lastProcessedAt = Date.now();
+async function loadState() {
+  const state = (await stateRef.get()).val() || {};
+  // প্রথমবার পুরনো কার্সর থেকে শুরু, যাতে সব পুরনো মেসেজ একসাথে না যায়
+  const since = state.since || state.lastProcessedAt || Date.now();
+  if (!state.since) await stateRef.child("since").set(since);
+  const cutoff = Date.now() - KEEP_MS;
+  replayFrom = Math.max(since, cutoff);
+  for (const [key, ts] of Object.entries(state.sent || {})) {
+    if (ts > cutoff) sent.add(key);
+    else sentRef.child(key).remove().catch(() => {});
   }
-  resumeFrom = lastProcessedAt;
-  console.log(`Resuming from cursor: ${new Date(lastProcessedAt).toISOString()}`);
+  console.log(`Replaying unsent since: ${new Date(replayFrom).toISOString()}`);
 }
 
-function flushCursor() {
-  if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
-  return cursorRef.set(lastProcessedAt).catch((e) => console.error("Cursor save failed:", e));
-}
-
-function advanceCursor(ts) {
-  if (!ts || ts <= lastProcessedAt) return;
-  lastProcessedAt = ts;
-  if (saveTimer) return;
-  saveTimer = setTimeout(() => { saveTimer = null; flushCursor(); }, 2000);
-}
-
-for (const sig of ["SIGTERM", "SIGINT"]) {
-  process.on(sig, async () => {
-    await flushCursor();
-    process.exit(0);
-  });
+/** একবারই পাঠায়; ব্যর্থ হলে ১ মিনিট পর পর আবার চেষ্টা (মোট ৫ বার) */
+async function pushOnce(key, ts, send, attempt = 1) {
+  if (sent.has(key) || (attempt === 1 && busy.has(key))) return sent.has(key);
+  busy.add(key);
+  let ok = false;
+  try {
+    ok = await send();
+  } catch (err) {
+    console.error("Push send failed", key, err);
+  }
+  if (ok) {
+    sent.add(key);
+    await sentRef.child(key).set(ts).catch((e) => console.error("Sent mark failed:", e));
+  } else if (attempt < 5) {
+    setTimeout(() => pushOnce(key, ts, send, attempt + 1), 60 * 1000);
+    return false;
+  }
+  busy.delete(key);
+  return ok;
 }
 
 const startedAt = Date.now(); // শুধু কলের জন্য
@@ -102,7 +108,7 @@ function watchChat(root, userUid) {
       const message = msgSnap.val();
       // শুধু প্রেরকের কপি পুশ ট্রিগার করে
       if (!message || message.senderUid !== userUid) return;
-      if (!(message.timestamp > resumeFrom)) return;
+      if (!(message.timestamp > replayFrom)) return;
 
       try {
         const sender = (await db.ref(`/${NODE_PROFILES}/${userUid}`).get()).val() || {};
@@ -115,10 +121,11 @@ function watchChat(root, userUid) {
         else if (message.type === "video") preview = "Video";
         else if (message.type) preview = "Attachment";
 
-        const ok = await sendOneSignalPush({
+        await pushOnce(`msg_${msgSnap.key}`, message.timestamp, () => sendOneSignalPush({
           externalId: peerUid,
           headings: senderName,
           contents: preview,
+          priority: 10,
           data: {
             conversationId: [userUid, peerUid].sort().join("_"),
             senderUid: userUid,
@@ -127,8 +134,7 @@ function watchChat(root, userUid) {
             messageId: msgSnap.key,
             type: message.type || null,
           },
-        });
-        if (ok) advanceCursor(message.timestamp);
+        }));
       } catch (err) {
         console.error("Push send failed", err);
       }
@@ -142,15 +148,16 @@ function watchGroupQueue() {
     const job = jobSnap.val();
     if (!job || !job.groupId || !job.senderUid) return;
     try {
-      if (job.timestamp > resumeFrom) {
+      if (job.timestamp > replayFrom) {
         const members = (await chatDb.ref(`/${NODE_GROUPS}/${job.groupId}/members`).get()).val() || {};
+        const targets = Object.keys(members).filter((uid) => uid !== job.senderUid);
         const preview = job.preview || "New message";
-        await Promise.all(Object.keys(members)
-          .filter((uid) => uid !== job.senderUid)
-          .map((uid) => sendOneSignalPush({
-            externalId: uid,
+        if (targets.length) {
+          const ok = await pushOnce(`grp_${jobSnap.key}`, job.timestamp, () => sendOneSignalPush({
+            externalId: targets,
             headings: job.senderName || "Feelivya",
             contents: preview,
+            priority: 10,
             data: {
               groupId: job.groupId,
               messageId: jobSnap.key,
@@ -159,10 +166,11 @@ function watchGroupQueue() {
               preview,
               timestamp: job.timestamp,
             },
-          })));
-        advanceCursor(job.timestamp);
+          }));
+          if (!ok) return; // জবটা থেকে যাবে, পরে আবার যাবে
+        }
       }
-      await jobSnap.ref.remove(); // পুরনো জব শুধু মুছে যায়
+      await jobSnap.ref.remove();
     } catch (err) {
       console.error("Group push failed", err);
     }
@@ -178,11 +186,11 @@ function watchUser(userUid) {
   db.ref(`/${NODE_NOTIFICATIONS}/${userUid}`).on("child_added", async (notifSnap) => {
     const notif = notifSnap.val();
     if (!notif || !notif.fromUid) return;
-    if (notif.timestamp && notif.timestamp <= lastProcessedAt) return;
+    if (!(notif.timestamp > replayFrom)) return;
     try {
       const fromName = notif.fromName || "Someone";
       const { title, body } = describeNotification(notif, fromName);
-      const ok = await sendOneSignalPush({
+      await pushOnce(`ntf_${notifSnap.key}`, notif.timestamp, () => sendOneSignalPush({
         externalId: userUid,
         headings: title,
         contents: body,
@@ -192,8 +200,7 @@ function watchUser(userUid) {
           fromName,
           targetPostId: notif.targetPostId || null,
         },
-      });
-      if (ok && notif.timestamp) advanceCursor(notif.timestamp);
+      }));
     } catch (err) {
       console.error("Notification push send failed", err);
     }
@@ -289,7 +296,7 @@ async function sendOneSignalPush({ externalId, headings, contents, data, priorit
     },
     body: JSON.stringify({
       app_id: ONESIGNAL_APP_ID,
-      include_aliases: { external_id: [externalId] },
+      include_aliases: { external_id: [].concat(externalId) },
       target_channel: "push",
       headings: { en: headings },
       contents: { en: contents },
@@ -299,7 +306,8 @@ async function sendOneSignalPush({ externalId, headings, contents, data, priorit
     }),
   });
   const body = await res.json().catch(() => ({}));
-  if (!res.ok) {
+  // ডিভাইস না পেলে OneSignal id দেয় না, সেটাও ব্যর্থ ধরা হবে
+  if (!res.ok || !body.id) {
     console.error("OneSignal API error:", body);
     return false;
   }
@@ -331,7 +339,7 @@ if (SELF_PING_URL) {
 
 // ---- শুরু: আগে কার্সর, তারপর লিসেনার ---------------------------------------
 (async () => {
-  await loadCursor();
+  await loadState();
   watchCalls();
   watchGroupQueue();
   db.ref(`/${NODE_PROFILES}`).on("child_added", (userSnap) => watchUser(userSnap.key));
