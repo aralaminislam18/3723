@@ -4,13 +4,13 @@
  * ব্যবহার : Render ইত্যাদিতে আলাদা Node সার্ভার হিসেবে চলে (node index.js)
  * নির্ভর : firebase-admin, node-fetch, service-account.json, env: ONESIGNAL_APP_ID /
  *          ONESIGNAL_REST_API_KEY / FIREBASE_DATABASE_URL
+ *          আলাদা চ্যাট ডাটাবেস থাকলে: CHAT_DATABASE_URL ও chat-service-account.json
  *
- * নতুন ডাটাবেস স্ট্রাকচার অনুযায়ী পরিবর্তন (পুরনো users/{uid}/... আর নেই):
- *   users                        -> userProfiles
- *   users/{uid}/conversations    -> userChats/{uid}
- *   users/{uid}/notifications    -> userNotifications/{uid}
- *   users/{uid}/callInbox        -> userCallInbox/{uid}
- *   calls/{callId}               -> আগের মতোই (রুটে মাস্টার নোড)
+ * ডাটাবেস স্ট্রাকচার:
+ *   userProfiles/{uid}
+ *   chatMessages/{uid}/{peerUid}/messages/{msgId}   (চ্যাট ডাটাবেস)
+ *   groups/{groupId}/members, groupPushQueue/{msgId} (চ্যাট ডাটাবেস)
+ *   userNotifications/{uid}, userCallInbox/{uid}, calls/{callId}
  */
 const admin = require("firebase-admin");
 const fetch = require("node-fetch");
@@ -20,35 +20,45 @@ const { createOtpHandler } = require("./otp-login");
 const ONESIGNAL_APP_ID = process.env.ONESIGNAL_APP_ID;
 const ONESIGNAL_REST_API_KEY = process.env.ONESIGNAL_REST_API_KEY;
 const FIREBASE_DATABASE_URL = process.env.FIREBASE_DATABASE_URL;
+const CHAT_DATABASE_URL = process.env.CHAT_DATABASE_URL;
 if (!ONESIGNAL_APP_ID || !ONESIGNAL_REST_API_KEY || !FIREBASE_DATABASE_URL) {
   console.error("Missing env vars: ONESIGNAL_APP_ID, ONESIGNAL_REST_API_KEY, FIREBASE_DATABASE_URL");
   process.exit(1);
 }
 
-const serviceAccount = require("./service-account.json");
 admin.initializeApp({
-  credential: admin.credential.cert(serviceAccount),
+  credential: admin.credential.cert(require("./service-account.json")),
   databaseURL: FIREBASE_DATABASE_URL,
 });
 const db = admin.database();
 
-// ---- নতুন ডাটাবেস নোডের নাম (এক জায়গায়, যাতে পরে বদলানো সহজ হয়) ----
+// অ্যাপে dbRoutes/chats সেট থাকলে আলাদা চ্যাট ডাটাবেস, না থাকলে মূল ডাটাবেস
+const chatDb = CHAT_DATABASE_URL
+  ? admin.initializeApp({
+      credential: admin.credential.cert(require("./chat-service-account.json")),
+      databaseURL: CHAT_DATABASE_URL,
+    }, "chat").database()
+  : db;
+
 const NODE_PROFILES = "userProfiles";
-const NODE_CHATS = "userChats";
+const NODE_CHAT_MESSAGES = "chatMessages";
+const NODE_OLD_CHATS = "userChats"; // পুরনো ভার্সনের অ্যাপ এখানে মেসেজ লেখে
+const NODE_GROUPS = "groups";
+const NODE_GROUP_QUEUE = "groupPushQueue";
 const NODE_NOTIFICATIONS = "userNotifications";
 const NODE_CALL_INBOX = "userCallInbox";
 const NODE_CALLS = "calls";
 
-const TTL_DEFAULT = 3 * 24 * 60 * 60; // ৩ দিন: ফোন অফলাইন থাকলে নেট এলে পাবে
-const TTL_CALL = 45;                  // কলের রিং ৪৫ সেকেন্ড, পুরনো কল আর বাজবে না
+const TTL_DEFAULT = 3 * 24 * 60 * 60; // ৩ দিন
+const TTL_CALL = 45;
 const TTL_CALL_ENDED = 120;
 
 // ---- কার্সর (শেষ কোন সময় পর্যন্ত পুশ গেছে) --------------------------------
 const cursorRef = db.ref("/_pushServerState/lastProcessedAt");
 let lastProcessedAt = 0;
+let resumeFrom = 0; // চালুর সময়ের কার্সর; চলার মধ্যে বদলায় না
 let saveTimer = null;
 
-/** ডাটাবেস থেকে কার্সর পড়ে; না পেলে এখনকার সময় ধরে */
 async function loadCursor() {
   try {
     const saved = (await cursorRef.get()).val();
@@ -57,16 +67,15 @@ async function loadCursor() {
     console.error("Failed to load cursor, defaulting to now:", err);
     lastProcessedAt = Date.now();
   }
+  resumeFrom = lastProcessedAt;
   console.log(`Resuming from cursor: ${new Date(lastProcessedAt).toISOString()}`);
 }
 
-/** কার্সর সঙ্গে সঙ্গে ডাটাবেসে সেভ করে */
 function flushCursor() {
   if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
   return cursorRef.set(lastProcessedAt).catch((e) => console.error("Cursor save failed:", e));
 }
 
-/** পুশ সফল হলে কার্সর সামনে বাড়ায় (২ সেকেন্ড পরে সেভ হয়) */
 function advanceCursor(ts) {
   if (!ts || ts <= lastProcessedAt) return;
   lastProcessedAt = ts;
@@ -76,31 +85,28 @@ function advanceCursor(ts) {
 
 for (const sig of ["SIGTERM", "SIGINT"]) {
   process.on(sig, async () => {
-    await flushCursor(); // রিডিপ্লয়/স্পিন-ডাউনের আগে কার্সর সেভ
+    await flushCursor();
     process.exit(0);
   });
 }
 
-const startedAt = Date.now(); // শুধু কলের জন্য (পুরনো কল কখনো রিপ্লে হবে না)
+const startedAt = Date.now(); // শুধু কলের জন্য
 
-// ---- প্রতিটি ইউজারের জন্য লিসেনার ----------------------------------------
-/** একজন ইউজারের চ্যাট, নোটিফিকেশন ও কল-ইনবক্স শোনে */
-function watchUser(userUid) {
-  // চ্যাট: userChats/{uid}/{peerUid}/messages/{msgId}
-  db.ref(`/${NODE_CHATS}/${userUid}`).on("child_added", (peerSnap) => {
+// ---- ১:১ চ্যাট ----------------------------------------------------------
+/** {root}/{uid}/{peerUid}/messages শোনে */
+function watchChat(root, userUid) {
+  chatDb.ref(`/${root}/${userUid}`).on("child_added", (peerSnap) => {
     const peerUid = peerSnap.key;
-    db.ref(`/${NODE_CHATS}/${userUid}/${peerUid}/messages`).on("child_added", async (msgSnap) => {
-      const messageId = msgSnap.key;
+    if (peerUid === userUid) return;
+    chatDb.ref(`/${root}/${userUid}/${peerUid}/messages`).on("child_added", async (msgSnap) => {
       const message = msgSnap.val();
-      if (!message || !message.senderUid) return;
-      const ts = message.timestamp || startedAt;
-      if (ts <= lastProcessedAt) return;
-      if (userUid !== message.senderUid) return; // শুধু প্রেরকের কপি পুশ ট্রিগার করে
-      if (!peerUid || peerUid === userUid) return;
+      // শুধু প্রেরকের কপি পুশ ট্রিগার করে
+      if (!message || message.senderUid !== userUid) return;
+      if (!(message.timestamp > resumeFrom)) return;
 
       try {
         const sender = (await db.ref(`/${NODE_PROFILES}/${userUid}`).get()).val() || {};
-        const senderName = sender.fullName || sender.name || sender.displayName || "Meetlity user";
+        const senderName = sender.fullName || sender.name || sender.displayName || "Feelivya user";
 
         let preview = "New message";
         if (message.type === "text" && message.text) preview = message.text;
@@ -118,17 +124,57 @@ function watchUser(userUid) {
             senderUid: userUid,
             senderName,
             preview,
-            messageId,
+            messageId: msgSnap.key,
+            type: message.type || null,
           },
         });
-        if (ok) advanceCursor(ts);
+        if (ok) advanceCursor(message.timestamp);
       } catch (err) {
         console.error("Push send failed", err);
       }
     });
-  });
+  }, (err) => console.error(`Chat watcher failed (${root})`, err));
+}
 
-  // নোটিফিকেশন (রিঅ্যাকশন/কমেন্ট/ফ্রেন্ড রিকোয়েস্ট ...): userNotifications/{uid}/{id}
+// ---- গ্রুপ চ্যাট ---------------------------------------------------------
+function watchGroupQueue() {
+  chatDb.ref(`/${NODE_GROUP_QUEUE}`).on("child_added", async (jobSnap) => {
+    const job = jobSnap.val();
+    if (!job || !job.groupId || !job.senderUid) return;
+    try {
+      if (job.timestamp > resumeFrom) {
+        const members = (await chatDb.ref(`/${NODE_GROUPS}/${job.groupId}/members`).get()).val() || {};
+        const preview = job.preview || "New message";
+        await Promise.all(Object.keys(members)
+          .filter((uid) => uid !== job.senderUid)
+          .map((uid) => sendOneSignalPush({
+            externalId: uid,
+            headings: job.senderName || "Feelivya",
+            contents: preview,
+            data: {
+              groupId: job.groupId,
+              messageId: jobSnap.key,
+              senderUid: job.senderUid,
+              senderName: job.senderName || "",
+              preview,
+              timestamp: job.timestamp,
+            },
+          })));
+        advanceCursor(job.timestamp);
+      }
+      await jobSnap.ref.remove(); // পুরনো জব শুধু মুছে যায়
+    } catch (err) {
+      console.error("Group push failed", err);
+    }
+  }, (err) => console.error("Group watcher failed", err));
+}
+
+// ---- প্রতিটি ইউজারের জন্য লিসেনার ----------------------------------------
+function watchUser(userUid) {
+  watchChat(NODE_CHAT_MESSAGES, userUid);
+  watchChat(NODE_OLD_CHATS, userUid);
+
+  // নোটিফিকেশন (রিঅ্যাকশন/কমেন্ট/ফ্রেন্ড রিকোয়েস্ট ...)
   db.ref(`/${NODE_NOTIFICATIONS}/${userUid}`).on("child_added", async (notifSnap) => {
     const notif = notifSnap.val();
     if (!notif || !notif.fromUid) return;
@@ -153,7 +199,7 @@ function watchUser(userUid) {
     }
   });
 
-  // ইনকামিং কল: userCallInbox/{uid}/{callId} = সময়, তারপর calls/{callId} থেকে বিস্তারিত
+  // ইনকামিং কল
   db.ref(`/${NODE_CALL_INBOX}/${userUid}`).on("child_added", async (callSnap) => {
     const callId = callSnap.key;
     const inboxTimestamp = callSnap.val();
@@ -166,7 +212,7 @@ function watchUser(userUid) {
 
       await sendOneSignalPush({
         externalId: userUid,
-        headings: call.callerName || "Meetlity",
+        headings: call.callerName || "Feelivya",
         contents: call.type === "video" ? "Incoming video call" : "Incoming audio call",
         data: {
           callId,
@@ -187,7 +233,7 @@ function watchUser(userUid) {
 const notifiedCallIds = new Set();
 const TERMINAL = new Set(["rejected", "cancelled", "timeout", "failed", "ended", "busy"]);
 
-/** কল শেষ হলে দুই পক্ষকেই "Call ended" পুশ দেয় (রিং বন্ধ করার জন্য) */
+/** কল শেষ হলে দুই পক্ষকেই "Call ended" পুশ দেয় */
 function watchCalls() {
   db.ref(`/${NODE_CALLS}`).on("child_changed", async (callSnap) => {
     try {
@@ -202,7 +248,7 @@ function watchCalls() {
         [call.callerId, call.calleeId].filter(Boolean).map((uid) =>
           sendOneSignalPush({
             externalId: uid,
-            headings: "Meetlity",
+            headings: "Feelivya",
             contents: "Call ended",
             data: { callEndedId: callId },
             priority: 10,
@@ -216,9 +262,8 @@ function watchCalls() {
   });
 }
 
-/** নোটিফিকেশনের ধরন অনুযায়ী শিরোনাম ও লেখা বানায় */
 function describeNotification(notif, fromName) {
-  const title = "Meetlity";
+  const title = "Feelivya";
   switch (notif.type) {
     case "like": return { title, body: `${fromName} liked your post` };
     case "comment": return { title, body: `${fromName} commented: ${notif.previewText || ""}`.trim() };
@@ -262,14 +307,14 @@ async function sendOneSignalPush({ externalId, headings, contents, data, priorit
   return true;
 }
 
-// ---- হেলথ সার্ভার + ওটিপি লগইন রুট ও সেলফ-পিং ---------------------------------------------
+// ---- হেলথ সার্ভার + ওটিপি লগইন রুট ও সেলফ-পিং ------------------------------
 const PORT = process.env.PORT || 3000;
 const otpHandler = createOtpHandler({ admin, db, sendOneSignalPush });
 http
   .createServer((req, res) => {
     if (otpHandler(req, res)) return;   // /auth/otp/request , /auth/otp/verify
     res.writeHead(200, { "Content-Type": "text/plain" });
-    res.end("Meetlity push server is running.\n");
+    res.end("Feelivya push server is running.\n");
   })
   .listen(PORT, () => console.log(`Health check server on port ${PORT}`));
 
@@ -288,8 +333,7 @@ if (SELF_PING_URL) {
 (async () => {
   await loadCursor();
   watchCalls();
-  // সব ইউজার userProfiles থেকে আসে (আগে ছিল /users)
+  watchGroupQueue();
   db.ref(`/${NODE_PROFILES}`).on("child_added", (userSnap) => watchUser(userSnap.key));
-  console.log("Meetlity OneSignal push server running.");
+  console.log("Feelivya OneSignal push server running.");
 })();
-   
