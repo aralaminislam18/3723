@@ -97,6 +97,7 @@ async function pushOnce(key, ts, send, attempt = 1) {
 }
 
 const startedAt = Date.now(); // শুধু কলের জন্য
+const pushedCalls = new Set();
 
 // ---- ১:১ চ্যাট ----------------------------------------------------------
 /** {root}/{uid}/{peerUid}/messages শোনে */
@@ -104,7 +105,10 @@ function watchChat(root, userUid) {
   chatDb.ref(`/${root}/${userUid}`).on("child_added", (peerSnap) => {
     const peerUid = peerSnap.key;
     if (peerUid === userUid) return;
-    chatDb.ref(`/${root}/${userUid}/${peerUid}/messages`).on("child_added", async (msgSnap) => {
+    // পুরো ইতিহাস নয়, শুধু না-পাঠানো সময়ের পরের মেসেজ: সার্ভার দ্রুত চালু হয়, মেমরি কম লাগে
+    chatDb.ref(`/${root}/${userUid}/${peerUid}/messages`)
+      .orderByChild("timestamp").startAt(replayFrom + 1)
+      .on("child_added", async (msgSnap) => {
       const message = msgSnap.val();
       // শুধু প্রেরকের কপি পুশ ট্রিগার করে
       if (!message || message.senderUid !== userUid) return;
@@ -207,10 +211,17 @@ function watchUser(userUid) {
   });
 
   // ইনকামিং কল
-  db.ref(`/${NODE_CALL_INBOX}/${userUid}`).on("child_added", async (callSnap) => {
+  // কলের id প্রতিবার একই (callerUid_calleeUid) আর ইনবক্স এন্ট্রি মোছা হয় না (0 হয়ে থাকে)।
+  // তাই প্রথম কল child_added, পরের সব কল child_changed হয়ে আসে। দুটোই শুনতে হবে।
+  const onCallInbox = async (callSnap) => {
     const callId = callSnap.key;
     const inboxTimestamp = callSnap.val();
-    if (typeof inboxTimestamp === "number" && inboxTimestamp < startedAt) return;
+    // 0 = কল শেষ; ১ মিনিট ছাড় = কলারের ফোনের ঘড়ি একটু পিছিয়ে থাকলেও বাদ না পড়ে
+    if (typeof inboxTimestamp === "number" && inboxTimestamp < startedAt - 60 * 1000) return;
+    const dedupeKey = `${callId}_${inboxTimestamp}`;
+    if (pushedCalls.has(dedupeKey)) return;
+    pushedCalls.add(dedupeKey);
+    if (pushedCalls.size > 5000) pushedCalls.clear();
     try {
       const call = (await db.ref(`/${NODE_CALLS}/${callId}`).get()).val();
       if (!call || call.status !== "ringing") return;
@@ -234,7 +245,10 @@ function watchUser(userUid) {
     } catch (err) {
       console.error("Call push send failed", err);
     }
-  });
+  };
+  const inbox = db.ref(`/${NODE_CALL_INBOX}/${userUid}`);
+  inbox.on("child_added", onCallInbox);
+  inbox.on("child_changed", onCallInbox);
 }
 
 const notifiedCallIds = new Set();
@@ -246,7 +260,11 @@ function watchCalls() {
     try {
       const callId = callSnap.key;
       const call = callSnap.val();
-      if (!call || !TERMINAL.has(call.status)) return;
+      if (!call) return;
+      if (!TERMINAL.has(call.status)) {
+        notifiedCallIds.delete(callId); // একই id তে নতুন কল শুরু হয়েছে
+        return;
+      }
       if (notifiedCallIds.has(callId)) return;
       notifiedCallIds.add(callId);
       if (notifiedCallIds.size > 5000) notifiedCallIds.clear();
